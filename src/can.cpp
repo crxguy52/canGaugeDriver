@@ -26,6 +26,65 @@ static void decodeEngGenStat5(const unsigned char *buf, EngineData *engData){
     engData->cel_on    = (buf[6] & 0x4) >> 2;
 }
 
+void service_can_rx(MCP_CAN &can, EngineData *engData, bool gate_on_int_pin){
+    // Read every frame waiting in the MCP2515 and decode it into engData.
+    // Called on every pass of loop(), not just on the main tick: the MCP2515 has only
+    // two RX buffers and the ECM sends some frames back to back, so a frame that isn't
+    // read before the next one for the same buffer arrives is dropped.
+    // MCP_PIN_INT is low while any RX buffer is full (only RX0IF/RX1IF are enabled in
+    // CANINTE), so the common case of no frame waiting costs a pin read, not an SPI transfer.
+    // With gate_on_int_pin false, skip the pin and ask over SPI: a backup in case the
+    // pin is broken or stuck high.
+    // Bounded to the number of RX buffers so a stuck-low INT pin can't hang the loop.
+    unsigned char len;
+    unsigned char buf[MAX_CHAR_IN_MESSAGE];
+
+    for(uint8_t i = 0; i < MCP_NUM_RX_BUFFERS; i++){
+        if(gate_on_int_pin && (digitalRead(MCP_PIN_INT) != LOW)){
+            break;
+        }
+        if(can.readMsgBuf(&len, buf) != CAN_OK){
+            break;
+        }
+        handle_received_message(can.getCanId(), buf, engData);
+    }
+}
+
+// Gap tracking for poll_can(). The MCP2515 only buffers two frames, so the time
+// between calls must stay shorter than the gap between back-to-back frames from the ECM.
+static uint16_t t_last_poll       = 0;   // TCNT1 at the previous poll_can() call
+static uint16_t gap_max_counts    = 0;   // Longest gap seen since the last get/reset
+static bool     gap_skip          = 1;   // t_last_poll isn't valid until the first call
+static uint16_t t_pause_start     = 0;   // TCNT1 when can_rx_gap_pause() was called
+
+void poll_can(MCP_CAN &can, EngineData *engData){
+    uint16_t t_now = timer1_now();
+    if(!gap_skip){
+        uint16_t gap = t_now - t_last_poll;   // Unsigned subtraction handles TCNT1 wrap
+        if(gap > gap_max_counts){ gap_max_counts = gap; }
+    }
+    gap_skip = 0;
+    t_last_poll = t_now;
+
+    service_can_rx(can, engData, CAN_RX_GATE_ON_INT_PIN);
+}
+
+uint16_t can_rx_gap_max_get_reset(void){
+    uint16_t m = gap_max_counts;
+    gap_max_counts = 0;
+    return m;
+}
+
+void can_rx_gap_pause(void){
+    t_pause_start = timer1_now();
+}
+
+void can_rx_gap_resume(void){
+    // Shift the gap in progress forward by the paused time; the rest of the tick still counts.
+    // Breaks if the pause is longer than one TCNT1 wrap.
+    t_last_poll += timer1_now() - t_pause_start;
+}
+
 void handle_received_message(
     const unsigned long canId,
     const unsigned char *buf,

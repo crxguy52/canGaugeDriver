@@ -20,9 +20,10 @@ Program for a Seeed CANBed to recieve CAN data from a GM ECU
 and drive a NB Miata tach, speedo, coolant gauge, and lights
 Also, send the appropriate CAN messages to command the AC compressor
 
-Timer0 sets a flag at MAIN_INT_FREQ_HZ; each tick the main loop:
-  - Reads one CAN message (if available) and decodes it into engData (can.cpp)
+Every pass of loop(), as fast as it spins:
+  - Reads any CAN frames waiting in the MCP2515 and decodes them into engData (can.cpp)
 
+Timer0 sets a flag at MAIN_INT_FREQ_HZ; each tick the main loop:
   - At FREQ_V_BUS_HZ
     - Reads inputs (bus voltage, fuel level, CEL pin, AC request), transmits them in gaugedriver_status over CAN
 
@@ -55,9 +56,13 @@ Timer4 drives the fuel gauge PWM (PIN_FUEL) at TIMER4_PWM_FREQ, with no output p
 MCP_CAN CAN(SPI_CS_PIN);    
 
  // Define all the variables
-unsigned char len = 0;
-unsigned char buf[8];  
 EngineData engData;
+
+#ifdef DEBUG
+  // CAN RX overflow counts, printed at FREQ_V_BUS_HZ
+  uint16_t rx_ovr_events_b0    = 0;   // Number of debug periods in which RXB0 overflowed (dropped >= 1 frame)
+  uint16_t rx_ovr_events_b1    = 0;   // Same for RXB1
+#endif
 
 volatile bool flag_mainloop = 0;
 
@@ -96,6 +101,7 @@ void setup()
     pinMode(PIN_OILP,     OUTPUT);
     pinMode(PIN_TACH,     OUTPUT);
     pinMode(PIN_LED,      OUTPUT);
+    pinMode(MCP_PIN_INT,  INPUT_PULLUP);   // MCP2515 drives it; pullup keeps it high (no frame) if it floats
 
     // Configure the arbID masks on the MCP2515 so we only recieve the messages we care about
     // MCP2515 has 2 masks and 6 filters:
@@ -106,15 +112,18 @@ void setup()
     CAN.init_Mask(0, 0, 0x7FF);        // All bits must match
     CAN.init_Mask(1, 0, 0x7FF);        // All bits must match
 
+    // The ECM sends ENGINE_GENERAL_STATUS_4 and _5 back to back (a fraction of a ms
+    // apart). Both go to RXB0 so the second one can roll over into RXB1 instead of
+    // being dropped while the first is still unread. RXB1 can't roll back into RXB0.
     // Filters for RXB0 (RXF0-1)
-    CAN.init_Filt(0, 0, ID_ENGINE_GENERAL_STATUS_1);
-    CAN.init_Filt(1, 0, ID_VEHICLE_SPEED_AND_DISTANCE);
+    CAN.init_Filt(0, 0, ID_ENGINE_GENERAL_STATUS_4);
+    CAN.init_Filt(1, 0, ID_ENGINE_GENERAL_STATUS_5);
 
     // Filters for RXB1 (RXF2-5)
-    CAN.init_Filt(2, 0, ID_ENGINE_GENERAL_STATUS_4);
-    CAN.init_Filt(3, 0, ID_ENGINE_GENERAL_STATUS_5);
-    CAN.init_Filt(4, 0, ID_ENGINE_GENERAL_STATUS_5);   // Duplicate just to blank out this filter
-    CAN.init_Filt(5, 0, ID_ENGINE_GENERAL_STATUS_5);   // Duplicate just to blank out this filter
+    CAN.init_Filt(2, 0, ID_ENGINE_GENERAL_STATUS_1);
+    CAN.init_Filt(3, 0, ID_VEHICLE_SPEED_AND_DISTANCE);
+    CAN.init_Filt(4, 0, ID_VEHICLE_SPEED_AND_DISTANCE);   // Duplicate just to blank out this filter
+    CAN.init_Filt(5, 0, ID_VEHICLE_SPEED_AND_DISTANCE);   // Duplicate just to blank out this filter
 
     // Set up the timer0 interrupt to run at MAIN_INT_FREQ_HZ
     timer0_init();
@@ -132,32 +141,20 @@ void setup()
 
 void loop(){
 
-  if(flag_mainloop == 1){     // Main loop flag is set in TIMER0 interrupt 
+  // Read CAN on every pass, not just on the main tick
+  poll_can(CAN, &engData);
 
-    flag_mainloop = 0;  
+  if(flag_mainloop == 1){     // Main loop flag is set in TIMER0 interrupt
+
+    flag_mainloop = 0;
 
     #ifdef CPU_LED_MAINLOOP
-      digitalWrite(PIN_LED, HIGH);
+      digitalWrite(PIN_LED, HIGH);    // High for the whole tick: its width is the longest CAN RX gap
     #endif
-  
-    // Check if there's CAN data available, drain the buffer
-    for(uint8_t i=0; i<4; i++){
-        if(CAN_MSGAVAIL == CAN.checkReceive()){
-            // If there's new data, read it. len: data length, buf: data buf
-            CAN.readMsgBuf(&len, buf);                    
-            unsigned long canId = CAN.getCanId();
 
-            // update engData based on the message
-            handle_received_message(canId, buf, &engData);
-        
-        }else{
-            break;
-        }        
-    }
-
-    #ifdef CPU_LED_MAINLOOP
-      digitalWrite(PIN_LED, LOW);     
-    #endif         
+    // Backup read over SPI that ignores the INT pin. If MCP_PIN_INT is broken or
+    // stuck high, CAN RX falls back to the tick rate instead of stopping silently.
+    service_can_rx(CAN, &engData, CAN_RX_POLL_SPI);
 
 
     // If it's time to read bus voltage, read and transmit it 
@@ -185,6 +182,17 @@ void loop(){
 
 
     #ifdef DEBUG
+        // Overflows since the last print, read before the prints can cause their own
+        uint8_t ovr = CAN.checkClearRxOverflow();
+        if(ovr & MCP_EFLG_RX0OVR){ rx_ovr_events_b0++; }
+        if(ovr & MCP_EFLG_RX1OVR){ rx_ovr_events_b1++; }
+
+        uint16_t rx_gap_max_counts = can_rx_gap_max_get_reset();
+
+        // The prints only exist in DEBUG. Keep their time out of the RX gap (the rest
+        // of this tick still counts) so the number reflects the release build.
+        can_rx_gap_pause();
+
         // Serial.print("RPM = ");    Serial.print(engData.rpm);         Serial.print(", ");
         // Serial.print("mph = ");    Serial.print(engData.mph);         Serial.print(", ");
         Serial.print("t_cool = "); Serial.print(engData.t_cool);      Serial.print(", ");
@@ -197,9 +205,15 @@ void loop(){
         Serial.print("Flags for oil, cool, voltage: ");
         Serial.print(engData.flag_oil_low);  Serial.print(",");
         Serial.print(engData.flag_cool_hot); Serial.print(",");
-        Serial.print(engData.flag_v_low);
+        Serial.print(engData.flag_v_low);  Serial.print(", ");
+        Serial.print("rx gap max us = "); Serial.print(rx_gap_max_counts * TIMER1_US_PER_COUNT, 0); Serial.print(", ");
+        Serial.print("rx ovr b0,b1 = ");  Serial.print(rx_ovr_events_b0); Serial.print(","); Serial.print(rx_ovr_events_b1);
         Serial.println();
-      #endif          
+
+        // Discard any overflow the prints caused. Max gap is per print period; overflow counts are cumulative.
+        can_rx_gap_resume();
+        CAN.checkClearRxOverflow();
+      #endif
     }
 
     // If it's time, transmit Platform General Status (AC compressor request)
@@ -220,9 +234,9 @@ void loop(){
     // Set the outputs based on the data and measurements we've received
     set_outputs(&engData);
 
-    #ifdef CPU_LED_TX1
-        digitalWrite(PIN_LED, LOW);     
-    #endif   
+    #if defined(CPU_LED_MAINLOOP) || defined(CPU_LED_TX1)
+        digitalWrite(PIN_LED, LOW);
+    #endif
 
     loopCount += 1;   // Increment the loop counter
 

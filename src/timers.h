@@ -25,6 +25,7 @@
 #define COUNT_INTVL_1HZ       (MAIN_INT_FREQ_HZ / FREQ_1HZ)
 #define TIMER1_FREQ           (F_CPU / TIMER1_PRESCALER)
 #define TIMER1_COMPARE_VALUE  100       // Initialize fast so it updates quickly
+#define TIMER1_US_PER_COUNT   (1e6 * TIMER1_PRESCALER / F_CPU)   // TCNT1 resolution, used to time the main loop in DEBUG
 #define WARN_BLINK_COUNTS     (TIMER1_FREQ / (2*WARN_BLINK_HZ))
 
 #if WARN_BLINK_COUNTS > 0xFFFF
@@ -66,6 +67,9 @@
 void timer0_init(void);
 
 void timer1_init(void);
+
+// Read the free-running Timer1 counter (TIMER1_US_PER_COUNT per count), interrupt-safe
+uint16_t timer1_now(void);
 
 // Configure timer4 as a fast-PWM timebase with no output pins connected
 void timer4_init(void);

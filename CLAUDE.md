@@ -36,9 +36,11 @@ Control flow:
 
 ```
 Timer0 COMPA ISR (MAIN_INT_FREQ_HZ) ──sets──> flag_mainloop
+loop(): every pass
+  └─ poll_can → service_can_rx → handle_received_message()  (src/can.cpp)
+        while MCP_PIN_INT low: read frame, decode into global EngineData
 loop(): on flag_mainloop
-  ├─ CAN.checkReceive → handle_received_message()  (src/can.cpp)
-  │     decode into global EngineData
+  ├─ service_can_rx(CAN_RX_POLL_SPI): backup read that ignores the INT pin
   ├─ every COUNT_INTVL_V_BUS ticks: read ADCs (vbus, fuel), CEL in, AC req;
   │     send_gaugedriver_status() on ID_GAUGEDRIVER (0x780, layout in
   │     dbc/gaugeDriver.dbc, copied into pyCANdash's gmlan_v1.10_custom.dbc)
@@ -64,8 +66,9 @@ Key points that span files:
 - **Gauge frequency output** works by adding a half-period to the compare register on each ISR (`OCR1x += interval`). `set_outputs()` computes the interval (`TIMER1_FREQ/(2*rpm*RPM2HZ)`).
 - **Gauge duty-cycle output.** Timer1 owns OC1A/OC1B, so `analogWrite` is broken on the fuel (D9) and oil (D10) pins. Fuel uses Timer4 interrupts instead. Timer4's own outputs can't be used, because D9 (#OC4B) and D10 (OC4B) share `OCR4B`. Coolant (D5) is on Timer3, so `analogWrite` still works there. Oil is on/off via `digitalWrite`. Calibration values are in `src/limits.h`, measured with `test_scripts/dutyTest`.
 - **ISRs write the ports directly** (`PORTB`/`PORTD`) for speed. The bit used in each ISR must match the pin in `hwdefs.h`.
-- **Globals shared with ISRs** are defined in the `.ino` and `extern`-declared in `src/interrupts.h`. `engData` is read inside ISRs but is not `volatile`.
-- **CAN RX filtering** is done in hardware by the MCP2515 masks and filters in `setup()`. RXB0 takes RPM (`ID_ENGINE_GENERAL_STATUS_1`, the fastest message), and RXB1 takes the other three. To add an RX message, update the masks and filters there *and* add a `case` in `handle_received_message()`.
+- **Globals shared with ISRs** are defined in the `.ino` and `extern`-declared in `src/interrupts.h`. The ISRs don't touch `engData` (not `volatile`); `set_outputs()` copies what they need into the `volatile` globals, writing 16-bit ones inside `ATOMIC_BLOCK`.
+- **CAN RX filtering** is done in hardware by the MCP2515 masks and filters in `setup()`. The MCP2515 has only two RX buffers, and only RXB0 rolls over into RXB1. The ECM sends `ENGINE_GENERAL_STATUS_4` and `_5` a fraction of a ms apart, so both go to RXB0 (the second one rolls over); RXB1 takes RPM and vehicle speed. With the old layout (both in RXB1, polled at 250 Hz), the log showed 93% of oil-pressure frames dropped. To add an RX message, update the masks and filters there *and* add a `case` in `handle_received_message()`, then check the new ID's timing against its neighbors in a log.
+- **CAN RX is read on every pass of `loop()`**, not on the 250 Hz tick, so the longest tick body sets the worst-case RX gap. Keep it under about 1 ms (in `DEBUG` the serial print reports `rx gap max us` and the MCP2515 overflow flags; with `CPU_LED_MAINLOOP` the LED is high for the tick body).
 - **The timing constants form a chain.** In `src/timers.h`, the preprocessor picks the Timer0 prescaler from `MAIN_INT_FREQ_HZ` and `F_CPU`, and every `COUNT_INTVL_*` value is derived from `MAIN_INT_FREQ_HZ`. Change frequencies there, not in the derived values.
 
 Where configuration lives:

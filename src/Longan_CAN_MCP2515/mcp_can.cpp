@@ -943,6 +943,22 @@ byte MCP_CAN::checkError(void)
 }
 
 /*********************************************************************************************************
+** Function name:           checkClearRxOverflow
+** Descriptions:            return the RX overflow bits of EFLG (MCP_EFLG_RX0OVR / MCP_EFLG_RX1OVR)
+**                          and clear them. A set bit means at least one frame was dropped because
+**                          that receive buffer was still full; it does not count how many.
+*********************************************************************************************************/
+byte MCP_CAN::checkClearRxOverflow(void)
+{
+    const byte ovrMask = MCP_EFLG_RX0OVR | MCP_EFLG_RX1OVR;
+    byte ovr = mcp2515_readRegister(MCP_EFLG) & ovrMask;
+    if(ovr) {
+        mcp2515_modifyRegister(MCP_EFLG, ovr, 0);
+    }
+    return ovr;
+}
+
+/*********************************************************************************************************
 ** Function name:           getCanId
 ** Descriptions:            when receive something you can get the can id!!
 *********************************************************************************************************/

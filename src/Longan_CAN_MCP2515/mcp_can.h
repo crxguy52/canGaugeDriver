@@ -128,6 +128,7 @@ public:
     byte readMsgBufID(unsigned long *ID, byte *len, byte *buf);     // read buf with object ID
     byte checkReceive(void);                                        // if something received
     byte checkError(void);                                          // if something error
+    byte checkClearRxOverflow(void);                                // return EFLG RX0OVR/RX1OVR bits, then clear them
     unsigned long getCanId(void);                                   // get can id when receive
     byte isRemoteRequest(void);                                     // get RR flag when receive
     byte isExtendedFrame(void);                                     // did we recieve 29bit frame?

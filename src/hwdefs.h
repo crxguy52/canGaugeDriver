@@ -72,7 +72,8 @@
 
 // Pin assignments
 #define SPI_CS_PIN          17 
-#define MCP_PIN_INT         7   // MCP2515 interrupt pin
+#define MCP_PIN_INT         7   // MCP2515 INT, Port E6. Low while an RX buffer holds a frame
+#define MCP_NUM_RX_BUFFERS  2   // MCP2515 has RXB0 and RXB1
 
 #define PIN_AC_REQ          0
 #define PIN_CEL_IN          1

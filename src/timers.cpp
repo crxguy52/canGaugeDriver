@@ -1,5 +1,14 @@
 #include "timers.h"
+#include <util/atomic.h>
 
+
+// 16-bit reads go through the shared TEMP register, which the Timer1 ISRs also use
+// when they write OCR1x, so block interrupts for the read
+uint16_t timer1_now(void){
+    uint16_t t;
+    ATOMIC_BLOCK(ATOMIC_RESTORESTATE){ t = TCNT1; }
+    return t;
+}
 
 // Configure timer0 to run at MAIN_INT_FREQ_HZ
 void timer0_init() {
